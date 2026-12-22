@@ -1,9 +1,8 @@
 {
-  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.16/MicrosoftTeams.schema.json",
-  "manifestVersion": "1.16",
-  "version": "1.0.0",
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.25",
+  "version": "1.0.1",
   "id": "REPLACE_WITH_MICROSOFT_APP_ID",
-  "packageName": "com.agent.teams.bot",
   "developer": {
     "name": "Agent Teams",
     "websiteUrl": "https://github.com/chb0github/agent-teams",
@@ -38,5 +37,20 @@
     "identity",
     "messageTeamMembers"
   ],
+  "webApplicationInfo": {
+    "id": "REPLACE_WITH_MICROSOFT_APP_ID",
+    "resource": "https://AgentTeamsBot"
+  },
+  "authorization": {
+    "permissions": {
+      "resourceSpecific": [
+        {
+          "name": "ChannelMessage.Read.Group",
+          "type": "Application"
+        }
+      ]
+    }
+  },
+  "supportsChannelFeatures": "tier1",
   "validDomains": []
 }
