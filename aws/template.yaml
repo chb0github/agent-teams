@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  agent-teams AWS relay: API Gateway (HTTP API) -> Lambda -> SQS queue
+  for Microsoft Teams Bot Framework webhooks.
+
+Resources:
+  AgentTeamsInboxQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: agent-teams-inbox
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 3600
+      VisibilityTimeout: 30
+      ReceiveMessageWaitTimeSeconds: 20
+
+  RelayLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SendToInboxQueue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt AgentTeamsInboxQueue.Arn
+
+  RelayFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: agent-teams-relay
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      MemorySize: 128
+      Role: !GetAtt RelayLambdaRole.Arn
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref AgentTeamsInboxQueue
+      Code:
+        ZipFile: |
+          import base64
+          import os
+          import boto3
+
+          sqs = boto3.client("sqs")
+          QUEUE_URL = os.environ["QUEUE_URL"]
+
+
+          def handler(event, context):
+              body = event.get("body") or ""
+              if event.get("isBase64Encoded"):
+                  body = base64.b64decode(body).decode("utf-8", errors="replace")
+
+              headers = event.get("headers") or {}
+              auth = None
+              for k, v in headers.items():
+                  if k.lower() == "authorization":
+                      auth = v
+                      break
+
+              kwargs = {"QueueUrl": QUEUE_URL, "MessageBody": body}
+              if auth is not None:
+                  kwargs["MessageAttributes"] = {
+                      "Authorization": {"DataType": "String", "StringValue": auth}
+                  }
+
+              sqs.send_message(**kwargs)
+              return {"statusCode": 200, "body": ""}
+
+  RelayHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: agent-teams-relay
+      ProtocolType: HTTP
+
+  RelayIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref RelayHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt RelayFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  RelayRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref RelayHttpApi
+      RouteKey: "POST /api/messages"
+      Target: !Sub "integrations/${RelayIntegration}"
+
+  RelayStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref RelayHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10
+        ThrottlingBurstLimit: 20
+
+  RelayInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RelayFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RelayHttpApi}/*/*/api/messages"
+
+  AgentTeamsPollerUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: agent-teams-poller
+      Policies:
+        - PolicyName: AgentTeamsQueuePoll
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt AgentTeamsInboxQueue.Arn
+
+Outputs:
+  WebhookEndpoint:
+    Description: Public HTTPS endpoint for Azure Bot Service
+    Value: !Sub "https://${RelayHttpApi}.execute-api.${AWS::Region}.amazonaws.com/api/messages"
+  ApiHostname:
+    Description: Stable execute-api hostname
+    Value: !Sub "${RelayHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  QueueUrl:
+    Description: SQS Queue URL for the agent PC poller
+    Value: !Ref AgentTeamsInboxQueue
+  PollerUserName:
+    Description: Scoped IAM user for the agent PC poller
+    Value: !Ref AgentTeamsPollerUser
