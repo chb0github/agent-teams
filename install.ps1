@@ -36,7 +36,10 @@ foreach ($SkillParent in @(
 # Start the daemon now and at every sign-in. The poller is added once the AWS relay is configured.
 $Services = @("daemon")
 $ConfigPath = Join-Path $env:USERPROFILE ".config\teams\config.json"
-if ((Test-Path $ConfigPath) -and (Get-Content $ConfigPath -Raw | ConvertFrom-Json).sqs_queue_url) {
+if (Test-Path (Join-Path $env:USERPROFILE ".config\teams\device.json")) {
+    $Services = @()
+    Write-Host "- This computer is connected with 'teams login', so no background programs are needed."
+} elseif ((Test-Path $ConfigPath) -and (Get-Content $ConfigPath -Raw | ConvertFrom-Json).sqs_queue_url) {
     if (Get-Command aws -ErrorAction SilentlyContinue) {
         $Services += "poller"
     } else {
