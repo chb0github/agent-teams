@@ -15,6 +15,9 @@ Channel & daemon config in ~/.config/teams/config.json:
     "listen_host": "127.0.0.1",
     "listen_port": 3978
   }
+
+With an AWS relay, none of this is needed on the computer: `teams login --relay <url>` connects it to
+your own one-to-one chat with the bot and saves a key for this computer in ~/.config/teams/device.json.
 """
 
 import argparse
@@ -22,12 +25,14 @@ import base64
 import hashlib
 import hmac
 import html
+import http.client
 import json
 import netrc
 import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -774,6 +779,290 @@ def cmd_close(args):
     print(f"Closed thread: {entry['name']}")
 
 
+DEVICE_FILE = CONFIG_FILE.parent / "device.json"
+RELAY_POLL_WAIT = 10
+NET_ERRORS = (OSError, http.client.HTTPException)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # never forward the device key to another address
+
+
+def load_device() -> dict | None:
+    """The relay connection saved by `teams login`, or None when the bot is used directly."""
+    if not DEVICE_FILE.exists():
+        return None
+    try:
+        dev = json.loads(DEVICE_FILE.read_text(encoding="utf-8"))
+        if dev["relay_url"] and dev["device_key"]:
+            return dev
+    except Exception:
+        pass
+    sys.exit(f"error: {DEVICE_FILE} is damaged. Run 'teams login' again.")
+
+
+def save_device(dev: dict):
+    DEVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICE_FILE.with_suffix(".json.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(dev, f, indent=2)
+    tmp.replace(DEVICE_FILE)
+
+
+def check_relay_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url.strip())
+    local = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    if not parts.hostname or not (parts.scheme == "https" or (parts.scheme == "http" and local)):
+        sys.exit("error: the relay address must start with https://")
+    return url.strip().rstrip("/")
+
+
+def relay_http(relay_url: str, method: str, path: str, payload: dict = None, key: str = None, timeout: int = 40) -> tuple[int, dict]:
+    headers = {"User-Agent": "agent-teams"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(relay_url + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+    except ValueError:
+        body = {}
+    return status, body if isinstance(body, dict) else {}
+
+
+def relay_call(dev: dict, method: str, path: str, payload: dict = None) -> dict:
+    """Call the relay as this computer, retrying when it is unreachable or busy."""
+    delay = 1
+    for attempt in range(4):
+        try:
+            status, body = relay_http(dev["relay_url"], method, path, payload, key=dev["device_key"])
+            problem = f"relay answered {status}"
+        except NET_ERRORS as e:
+            status, body, problem = 0, {}, f"relay not reachable: {e}"
+        if 200 <= status < 300:
+            return body
+        if status == 401:
+            sys.exit("error: this computer is not connected to AgentBot any more. Run 'teams login'.")
+        if status and status != 429 and status < 500:
+            break
+        if attempt < 3:
+            time.sleep(delay)
+            delay *= 3
+    detail = body.get("error")
+    raise RuntimeError(f"{problem}{f' ({detail})' if isinstance(detail, str) else ''}")
+
+
+def relay_send(dev: dict, session_id: str, title: str | None, kind: str, text: str, req_id: str = None) -> dict:
+    # The same idempotency key is used for every retry, so a message is never posted twice.
+    res = relay_call(dev, "POST", "/send", {
+        "session_id": session_id,
+        "title": (title or f"{session_id} ({datetime.now().strftime('%b %d %H:%M')})")[:128],
+        "kind": kind,
+        "text": text,
+        "req_id": req_id,
+        "idempotency_key": secrets.token_hex(16),
+    })
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    thread_marker(session_id).touch()
+    return res
+
+
+def thread_marker(session_id: str) -> Path:
+    """Exists while the session has a thread in the chat."""
+    return INBOX_DIR / f"{relay_key(session_id)}.open"
+
+
+def remove_from_inbox(key: str, activity_id):
+    p = inbox_path(key)
+    if not p.exists():
+        return
+    with open(p, "r+") as f:
+        lock_file(f)
+        try:
+            keep = [line for line in f if line.strip() and json.loads(line).get("activity_id") != activity_id]
+            f.seek(0)
+            f.truncate()
+            f.writelines(keep)
+            f.flush()
+        finally:
+            unlock_file(f)
+
+
+def relay_key(session_id: str) -> str:
+    # The hash keeps sessions apart when their names only differ in characters a file name can't hold.
+    return f"relay_{safe_key(session_id)[:60]}_{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:12]}"
+
+
+def relay_fetch(dev: dict, session_id: str, wait: int):
+    """Store this session's new messages where ask, approve, inbox and wait look for them."""
+    query = urllib.parse.urlencode({"wait": wait, "session_id": session_id})
+    messages = relay_call(dev, "GET", f"/poll?{query}").get("messages") or []
+    if not messages:
+        return
+    key = relay_key(session_id)
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    # Commands running at the same time can receive the same message, so only the first one stores it.
+    with open(INBOX_DIR / f"{key}.seen", "a+", encoding="utf-8") as f:
+        lock_file(f)
+        try:
+            f.seek(0)
+            seen = f.read().split()
+            for m in messages:
+                if m.get("session_id") != session_id or str(m["id"]) in seen:
+                    continue
+                if m.get("kind") == "decision":
+                    write_response(f"req_{m['req_id']}", {"decision": m["decision"], "ts": time.time()})
+                else:
+                    payload = {"text": m.get("text") or "", "activity_id": m["id"], "ts": time.time()}
+                    write_response(f"conv_{key}", payload)
+                    append_inbox(key, payload)
+                seen.append(str(m["id"]))
+            f.seek(0)
+            f.truncate()
+            f.write("\n".join(seen[-500:]))
+            f.flush()
+        finally:
+            unlock_file(f)
+    relay_call(dev, "POST", "/ack", {"ids": [m["id"] for m in messages]})
+
+
+def relay_wait(dev: dict, session_id: str, deadline: float | None, check):
+    """Poll until check() returns something or the deadline passes. Rides out relay outages."""
+    warned = False
+    while True:
+        found = check()
+        if found:
+            return found
+        left = None if deadline is None else deadline - time.time()
+        if left is not None and left <= 0:
+            return None
+        try:
+            relay_fetch(dev, session_id, RELAY_POLL_WAIT if left is None else max(1, min(RELAY_POLL_WAIT, int(left))))
+            warned = False
+        except RuntimeError as e:
+            if not warned:
+                print(f"warning: {e}; still trying", file=sys.stderr, flush=True)
+                warned = True
+            time.sleep(5 if left is None else max(0, min(5, left)))
+
+
+def cmd_login(args):
+    url = args.relay
+    if not url and CONFIG_FILE.exists():
+        try:
+            url = json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("relay_url")
+        except Exception as e:
+            sys.exit(f"error: failed to parse {CONFIG_FILE}: {e}")
+    if not url:
+        sys.exit("error: pass the relay address: teams login --relay https://...")
+    url = check_relay_url(url)
+    try:
+        status, start = relay_http(url, "POST", "/pair/start", {"device_name": args.name[:64]})
+    except NET_ERRORS as e:
+        sys.exit(f"error: relay not reachable: {e}")
+    if status != 200 or not start.get("code") or not start.get("pair_token"):
+        sys.exit(f"error: the relay could not start pairing (HTTP {status})")
+
+    print("Open your chat with AgentBot in Teams and send this message:\n")
+    print(f"    pair {start['code']}\n")
+    print(f"Then press Connect on the card that names this computer ({args.name}).", flush=True)
+    deadline = time.time() + int(start.get("expires_in") or 600)
+    while time.time() < deadline:
+        time.sleep(3)
+        try:
+            status, body = relay_http(url, "POST", "/pair/finish", {"pair_token": start["pair_token"]})
+        except NET_ERRORS:
+            continue
+        if status == 200 and body.get("device_key"):
+            save_device({"relay_url": url, "device_key": body["device_key"],
+                         "device_name": args.name, "user_name": body.get("user_name")})
+            print(f"Connected{' as ' + body['user_name'] if body.get('user_name') else ''}. Try: teams notify \"Hello\"")
+            return
+        if status == 403:
+            sys.exit("Cancelled in Teams. This computer was not connected.")
+        if status == 410:
+            break
+        if status != 202 and status != 429 and status < 500:
+            sys.exit(f"error: pairing failed (HTTP {status})")
+    sys.exit("The code expired. Run 'teams login' again.")
+
+
+def cmd_logout(args):
+    dev = load_device()
+    if not dev:
+        sys.exit("This computer is not connected to a relay.")
+    try:
+        status, _ = relay_http(dev["relay_url"], "DELETE", "/device", key=dev["device_key"])
+    except NET_ERRORS as e:
+        sys.exit(f"error: relay not reachable, so the key was not cancelled: {e}")
+    if status not in (200, 204, 401):
+        sys.exit(f"error: the relay could not cancel the key (HTTP {status})")
+    DEVICE_FILE.unlink(missing_ok=True)
+    print("Disconnected this computer from AgentBot.")
+
+
+def print_messages(msgs: list[dict], as_json: bool):
+    if as_json:
+        print(json.dumps(msgs))
+    else:
+        for m in msgs:
+            print(m["text"])
+
+
+def relay_command(dev: dict, args):
+    """notify, approve, ask, inbox, wait and close through the relay."""
+    session, key = args.session, relay_key(args.session)
+    if args.cmd == "notify":
+        res = relay_send(dev, session, args.title, "text", args.message)
+        if args.json:
+            print(json.dumps({"ok": True, "activity_id": res.get("message_id")}))
+    elif args.cmd == "approve":
+        req_id = secrets.token_hex(16)
+        relay_send(dev, session, args.title, "approval", args.message, req_id)
+        resp = relay_wait(dev, session, time.time() + args.timeout, lambda: read_response(f"req_{req_id}"))
+        print(resp["decision"] if resp else "timeout")
+        sys.exit(2 if not resp else 0 if resp["decision"] == "approve" else 1)
+    elif args.cmd == "ask":
+        # Collect earlier messages first, so none of them is taken for the answer.
+        relay_fetch(dev, session, 0)
+        read_response(f"conv_{key}")
+        relay_send(dev, session, args.title, "text", args.message)
+        resp = relay_wait(dev, session, time.time() + args.timeout, lambda: read_response(f"conv_{key}"))
+        if not resp:
+            print("timeout", file=sys.stderr)
+            sys.exit(2)
+        remove_from_inbox(key, resp["activity_id"])
+        print(resp["text"])
+    elif args.cmd == "inbox":
+        relay_fetch(dev, session, 0)
+        print_messages(drain_inbox(key, peek=args.peek), args.json)
+    elif args.cmd == "wait":
+        # Users can't start a thread in the chat themselves, so make sure there is one to reply in.
+        if not thread_marker(session).exists():
+            relay_send(dev, session, args.title, "text", "Session started. Reply here anytime to steer the agent.")
+        deadline = (time.time() + args.timeout) if args.timeout > 0 else None
+        msgs = relay_wait(dev, session, deadline, lambda: drain_inbox(key))
+        if not msgs:
+            print("timeout", file=sys.stderr)
+            sys.exit(2)
+        print_messages(msgs, args.json)
+    elif args.cmd == "close":
+        relay_call(dev, "POST", "/close", {"session_id": session})
+        thread_marker(session).unlink(missing_ok=True)
+        print(f"Closed thread: {session}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="teams", description="2-way MS Teams CLI with isolated channel threads per session")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -821,8 +1110,27 @@ def main():
     p_daemon.add_argument("--port", type=int, default=None, help="Bind port (default from config or 3978)")
     p_daemon.set_defaults(func=cmd_daemon)
 
+    p_login = sub.add_parser("login", help="Connect this computer to your own chat with the bot through a relay")
+    p_login.add_argument("--relay", default=None, help="Relay address (default: relay_url in config.json)")
+    p_login.add_argument("--name", default=socket.gethostname() or "computer", help="Name shown in Teams for this computer")
+    p_login.set_defaults(func=cmd_login)
+
+    p_logout = sub.add_parser("logout", help="Cancel this computer's relay key")
+    p_logout.set_defaults(func=cmd_logout)
+
     args = parser.parse_args()
-    args.func(args)
+    if args.cmd in ("daemon", "login", "logout"):
+        args.func(args)
+        return
+    dev = load_device()
+    if not dev:
+        args.func(args)
+        return
+    try:
+        relay_command(dev, args)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(3)  # 1 and 2 mean denied and timed out
 
 
 if __name__ == "__main__":

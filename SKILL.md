@@ -11,6 +11,8 @@ description: >-
 
 Use the `teams` CLI (`~/.local/bin/teams`) to communicate with the user over Microsoft Teams from any agent or session. Each session automatically gets its own isolated **channel thread** in the user's Teams channel, and multiple concurrent sessions can wait on approvals/questions safely without colliding.
 
+If this computer was connected with `teams login`, messages go to the user's private chat with the bot instead, one thread per session. The commands are the same, and no daemon is needed. Exit code `3` means the relay couldn't be reached: it is not an answer from the user.
+
 ## Session Isolation
 
 Always pass a unique `--session` (e.g., your conversation ID or `<repo>-<short_id>`) and optional `--title` so your session has its own dedicated channel thread:

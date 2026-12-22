@@ -111,6 +111,24 @@ teams approve --session test-01 "Approve this test?"
 
 ---
 
+## Private Chats for Several Users (Relay Mode)
+
+With a relay that holds the bot's credentials, each user talks to **AgentBot** in their own one-to-one chat, and each agent session gets its own thread there. A computer needs no bot password, AWS credentials, daemon or poller.
+
+1. Install the Teams app for yourself (**Apps → AgentBot → Add**), so the bot can message you.
+2. Connect the computer:
+   ```bash
+   teams login --relay https://<relay-domain>
+   ```
+   Send the `pair <code>` message it shows to AgentBot, and press **Connect** on the card that names your computer.
+3. Use the commands below as usual. They exit with code `3` if the relay can't be reached.
+
+`teams login` saves a key for this computer in `~/.config/teams/device.json`. `teams logout` cancels it. Teams currently lets users reply in these threads but not start one, so `teams wait` opens a thread if the session has none.
+
+Whoever runs the relay can read messages and could alter replies and approvals, so only connect to a relay you trust.
+
+---
+
 ## CLI Reference
 
 ```bash

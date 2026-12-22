@@ -28,7 +28,10 @@ done
 CONFIG="$HOME/.config/teams/config.json"
 SERVICES="daemon"
 SERVICE_PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-if grep -Eqs '"sqs_queue_url"[[:space:]]*:[[:space:]]*"https://' "$CONFIG"; then
+if [ -f "$HOME/.config/teams/device.json" ]; then
+  SERVICES=""
+  echo "- This computer is connected with 'teams login', so no background programs are needed."
+elif grep -Eqs '"sqs_queue_url"[[:space:]]*:[[:space:]]*"https://' "$CONFIG"; then
   if AWS_BIN="$(command -v aws)"; then
     SERVICES="daemon poller"
     SERVICE_PATH="$(dirname "$AWS_BIN"):$SERVICE_PATH"
