@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""teams-sqs-poller - moves Teams webhooks from the AWS SQS queue to the local `teams daemon`.
+
+Uses the AWS CLI for queue access. Settings in ~/.config/teams/config.json:
+  "sqs_queue_url": "https://sqs.<region>.amazonaws.com/<account>/agent-teams-inbox",
+  "aws_profile": "agent-teams-poller"
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict
+from datetime import datetime
+from pathlib import Path
+
+CONFIG_FILE = Path.home() / ".config" / "teams" / "config.json"
+SEEN_MAX = 1000
+
+
+def log(msg: str):
+    print(f"[{datetime.now().isoformat(timespec='seconds')}] {msg}", flush=True)
+
+
+def aws(cfg: dict, *args: str) -> dict:
+    cmd = ["aws", "sqs", *args, "--queue-url", cfg["queue_url"], "--region", cfg["region"], "--output", "json"]
+    if cfg["profile"]:
+        cmd += ["--profile", cfg["profile"]]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60,
+                         env={**os.environ, "PYTHONUTF8": "1", "AWS_CLI_FILE_ENCODING": "UTF-8"})
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip()[:300] or f"aws exited with {res.returncode}")
+    return json.loads(res.stdout) if res.stdout.strip() else {}
+
+
+def forward(cfg: dict, body: str, auth: str) -> int:
+    """POST the original body and Authorization header to the daemon and return its HTTP status."""
+    req = urllib.request.Request(cfg["daemon_url"], data=body.encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": auth})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def activity_id(body: str) -> str | None:
+    try:
+        act = json.loads(body)
+        return f"{act['conversation']['id']}|{act['id']}" if act.get("id") else None
+    except Exception:
+        return None
+
+
+def handle(cfg: dict, msg: dict, seen: OrderedDict) -> bool:
+    """Process one queue message. Returns True when it can be deleted."""
+    body = msg.get("Body") or ""
+    auth = ((msg.get("MessageAttributes") or {}).get("Authorization") or {}).get("StringValue") or ""
+    key = activity_id(body)
+    if key and key in seen:
+        log("duplicate skipped")
+        return True
+    try:
+        status = forward(cfg, body, auth)
+    except OSError as e:
+        log(f"daemon not reachable, message stays queued: {e}")
+        return False
+    log(f"daemon answered {status}")
+    if status >= 500:
+        return False
+    # Remember only accepted messages, so a rejected one can't block a real one with the same id.
+    if key and status < 300:
+        seen[key] = True
+        while len(seen) > SEEN_MAX:
+            seen.popitem(last=False)
+    return True
+
+
+def load() -> dict:
+    cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+    queue_url = os.environ.get("TEAMS_SQS_QUEUE_URL") or cfg.get("sqs_queue_url") or ""
+    match = re.match(r"https://sqs\.([a-z0-9-]+)\.amazonaws\.com/", queue_url)
+    if not match:
+        sys.exit(f"error: set 'sqs_queue_url' in {CONFIG_FILE}")
+    return {
+        "queue_url": queue_url,
+        "region": match.group(1),
+        "profile": cfg.get("aws_profile") or "",
+        "daemon_url": f"http://127.0.0.1:{int(cfg.get('listen_port') or 3978)}/api/messages",
+    }
+
+
+def poll_once(cfg: dict, seen: OrderedDict):
+    res = aws(cfg, "receive-message", "--wait-time-seconds", "20", "--max-number-of-messages", "10",
+              "--message-attribute-names", "Authorization")
+    for msg in res.get("Messages") or []:
+        if handle(cfg, msg, seen):
+            aws(cfg, "delete-message", "--receipt-handle", msg["ReceiptHandle"])
+
+
+def main():
+    cfg, seen, delay = load(), OrderedDict(), 5
+    log("polling for Teams messages")
+    while True:
+        try:
+            poll_once(cfg, seen)
+            delay = 5
+        except KeyboardInterrupt:
+            return
+        except Exception as e:
+            log(f"queue error, retrying in {delay}s: {e}")
+            time.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
+if __name__ == "__main__":
+    main()
