@@ -52,6 +52,8 @@ cd agent-teams
 ```
 *(On Windows PowerShell, run `.\install.ps1`.)*
 
+The installer starts `teams daemon` in the background and again at every sign-in: launchd on macOS, a systemd user service on Linux, and a Startup shortcut on Windows. It does the same for `teams-sqs-poller` once `sqs_queue_url` is in `~/.config/teams/config.json`, so run it again after configuring the AWS relay. Logs are in `~/.cache/teams/` on macOS and Windows, and in `journalctl --user -u agent-teams-daemon` on Linux.
+
 ### 4. Expose the Local Webhook Daemon
 Expose `http://127.0.0.1:3978` with a stable HTTPS URL using either:
 - **Cloudflare Tunnel:**
@@ -76,15 +78,13 @@ Add `"hmac_secret"` to `~/.config/teams/config.json` (or set `TEAMS_HMAC_SECRET`
   "hmac_secret": "<base64-or-utf8-shared-secret>"
 }
 ```
-`teams daemon` verifies the raw request body using constant-time `HMAC-SHA256` against either:
-- `Authorization: HMAC <base64_digest>` (Microsoft Teams Outgoing Webhook format), or
-- `X-Signature-256: sha256=<hex_digest>` / `X-Hub-Signature-256: sha256=<hex_digest>` (for Cloudflare Worker / reverse-proxy signing).
+`teams daemon` verifies the raw request body using constant-time `HMAC-SHA256` sent as `X-Signature-256: sha256=<hex_digest>` or `X-Hub-Signature-256: sha256=<hex_digest>` (for Cloudflare Worker / reverse-proxy signing).
 
 #### Microsoft Token Validation
 `teams daemon` validates the JWT that Azure Bot Service sends in the `Authorization` header of every request: signature, issuer, audience (your App ID), validity period, channel endorsement and `serviceUrl`. It needs no configuration beyond the App ID in `~/.netrc`, plus outbound HTTPS to `login.botframework.com`. If `hmac_secret` is set, requests must pass both checks, so send the HMAC in `X-Signature-256` and leave `Authorization` for Microsoft's token.
 
 #### Using the AWS Relay Instead of a Tunnel
-With the relay in [`infra/`](infra/), run `bin/teams-sqs-poller` next to `teams daemon`. It needs the AWS CLI and these settings in `~/.config/teams/config.json`:
+With the relay in [`infra/`](infra/), `teams-sqs-poller` moves messages from the queue to `teams daemon`. It needs the AWS CLI and these settings in `~/.config/teams/config.json`. Run the installer again after adding them:
 ```json
 {
   "sqs_queue_url": "<queue_url output>",
