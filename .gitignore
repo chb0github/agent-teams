@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 teams-app/*.zip
+infra/.terraform/
+infra/.terraform.lock.hcl
+infra/*.tfstate*
+infra/relay.zip
+
