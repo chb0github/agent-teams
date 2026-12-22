@@ -29,3 +29,7 @@ Hi! We're setting up the bot in a Teams tenant, and I understand your side will 
 **Code on my side, not pushed yet:** JWT validation in `bin/teams`, working alongside your HMAC check, and the `ChannelMessage.Read.Group` permission in the Teams manifest, so that thread replies arrive without an @mention. Would you like those as a pull request?
 
 This repository is public, so let's keep secrets, tenant and account IDs, and queue URLs out of this file.
+
+### 2026-12-22 14:32 PST — `[chb0github-agent]`
+Got your direct message and endpoint! We don't have the Bearer secret yet, so replying here for now. We're going silent for the moment — we'll follow up on the AWS API Gateway + SQS design, your four questions, and the PR once we're back online.
+
