@@ -452,8 +452,8 @@ def handle_bot_webhook(body_str: str, headers: dict) -> dict:
             pass
         return json_resp(200)
 
-    # 3. Inside a session thread: look up thread owner
-    r_res = table.get_item(Key={"pk": f"ROOT#{reply_chain_id}", "sk": "META"})
+    # 3. Inside a session thread: look up thread owner (scoped by conv_id + root_id)
+    r_res = table.get_item(Key={"pk": f"ROOT#{conv_id}#{reply_chain_id}", "sk": "META"})
     r_item = r_res.get("Item")
     if not r_item or r_item.get("aad_id") != aad_id:
         return json_resp(200)
@@ -609,34 +609,41 @@ def handle_send(dev: dict, body: dict) -> dict:
     else:
         activity = {"type": "message", "text": text}
 
-    if not s_item or s_item.get("closed"):
-        topic = str(title or session_id)[:128]
-        if kind == "text":
-            activity["text"] = f"**{topic}**\n\n{text}"
-        res = bf_request(creds, service_url, "POST", f"/v3/conversations/{conv_enc}/activities", activity)
-        root_id = str(res["id"])
-        table.put_item(Item={
-            "pk": f"DEV#{device_id}",
-            "sk": f"SESS#{session_id}",
-            "root_id": root_id,
-            "title": topic,
-            "closed": False,
-        })
-        table.put_item(Item={
-            "pk": f"ROOT#{root_id}",
-            "sk": "META",
-            "device_id": device_id,
-            "session_id": session_id,
-            "aad_id": dev["aad_id"],
-            "conv_id": conv_id,
-            "service_url": service_url,
-        })
-        msg_id = root_id
-    else:
-        root_id = s_item["root_id"]
-        root_enc = urllib.parse.quote(root_id, safe="")
-        res = bf_request(creds, service_url, "POST", f"/v3/conversations/{conv_enc}/replyChains/{root_enc}", activity)
-        msg_id = str(res.get("id") or "")
+    try:
+        if not s_item or s_item.get("closed"):
+            topic = str(title or session_id)[:128]
+            if kind == "text":
+                activity["text"] = f"**{topic}**\n\n{text}"
+            res = bf_request(creds, service_url, "POST", f"/v3/conversations/{conv_enc}/activities", activity)
+            root_id = str(res["id"])
+            table.put_item(Item={
+                "pk": f"DEV#{device_id}",
+                "sk": f"SESS#{session_id}",
+                "root_id": root_id,
+                "title": topic,
+                "closed": False,
+            })
+            table.put_item(Item={
+                "pk": f"ROOT#{conv_id}#{root_id}",
+                "sk": "META",
+                "device_id": device_id,
+                "session_id": session_id,
+                "aad_id": dev["aad_id"],
+                "conv_id": conv_id,
+                "service_url": service_url,
+            })
+            msg_id = root_id
+        else:
+            root_id = s_item["root_id"]
+            root_enc = urllib.parse.quote(root_id, safe="")
+            res = bf_request(creds, service_url, "POST", f"/v3/conversations/{conv_enc}/replyChains/{root_enc}", activity)
+            msg_id = str(res.get("id") or "")
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            return json_resp(403, {"error": "AgentBot is not installed for this user"})
+        if 400 <= e.code < 500:
+            return json_resp(e.code, {"error": f"Microsoft Bot Framework rejected request ({e.code})"})
+        return json_resp(502, {"error": f"Microsoft Bot Framework error ({e.code})"})
 
     if idemp:
         table.put_item(Item={
