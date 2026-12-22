@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+PYTHON3="$(command -v python3)"
+
+mkdir -p "$HOME/.local/bin"
+chmod +x "$REPO_DIR/bin/teams"
+ln -sfn "$REPO_DIR/bin/teams" "$HOME/.local/bin/teams"
+echo "✓ Linked ~/.local/bin/teams -> $REPO_DIR/bin/teams"
+
+# Install skill into any existing agent skill directories
+for dir in \
+  "$HOME/.gemini/antigravity-cli/skills" \
+  "$HOME/.claude/skills" \
+  "$HOME/.codex/skills"; do
+  if [ -d "$dir" ]; then
+    rm -rf "$dir/teams"
+    ln -sfn "$REPO_DIR" "$dir/teams"
+    echo "✓ Linked $dir/teams -> $REPO_DIR"
+  fi
+done
+
+# macOS launchd daemon
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PLIST="$HOME/Library/LaunchAgents/com.agent-teams.teams-daemon.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.cache/teams"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agent-teams.teams-daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${PYTHON3}</string>
+        <string>${HOME}/.local/bin/teams</string>
+        <string>daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${HOME}/.cache/teams/daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>${HOME}/.cache/teams/daemon.log</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "✓ Installed & started launchd daemon: $PLIST"
+fi

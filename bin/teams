@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""teams — 2-way Microsoft Teams CLI & Bot webhook daemon with isolated channel threads per agent session.
+
+Credentials are read from ~/.netrc (or ~/_netrc on Windows):
+  machine api.botframework.com
+    login <microsoft_app_id>
+    password <microsoft_app_password>
+
+Channel & daemon config in ~/.config/teams/config.json:
+  {
+    "tenant_id": "<azure-tenant-id-or-botframework.com>",
+    "service_url": "https://smba.trafficmanager.net/amer/",
+    "channel_id": "19:...@thread.tacv2",
+    "allowed_user_ids": ["<aad-object-id>"],
+    "listen_host": "127.0.0.1",
+    "listen_port": 3978
+  }
+"""
+
+import argparse
+import html
+import json
+import netrc
+import os
+import re
+import secrets
+import signal
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+def lock_file(f, nonblocking: bool = False):
+    if os.name == "nt":
+        f.seek(0)
+        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+        try:
+            msvcrt.locking(f.fileno(), mode, 1)
+        except OSError as e:
+            if nonblocking:
+                raise BlockingIOError from e
+            raise
+    else:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(f, flags)
+
+
+def unlock_file(f):
+    if os.name == "nt":
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+CONFIG_FILE = Path.home() / ".config" / "teams" / "config.json"
+CACHE_DIR = Path.home() / ".cache" / "teams"
+RESP_DIR = CACHE_DIR / "responses"
+INBOX_DIR = CACHE_DIR / "inbox"
+TOPICS_FILE = CACHE_DIR / "topics.json"
+TOKEN_FILE = CACHE_DIR / "token.json"
+
+
+def load_config(require_channel: bool = True) -> dict:
+    last_err = None
+    auth = None
+    candidates = [None, Path.home() / ".netrc", Path.home() / "_netrc"]
+    for cand in candidates:
+        try:
+            if cand is None:
+                nrc = netrc.netrc()
+            elif cand.exists():
+                nrc = netrc.netrc(str(cand))
+            else:
+                continue
+            auth = nrc.authenticators("api.botframework.com")
+            if auth:
+                break
+        except Exception as e:
+            last_err = e
+            auth = None
+
+    if not auth:
+        hint = f" ({last_err})" if last_err else ""
+        sys.exit(f"error: no 'machine api.botframework.com' entry in ~/.netrc or ~/_netrc{hint}")
+    app_id, _, app_password = auth
+
+    cfg = {}
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text())
+        except Exception as e:
+            sys.exit(f"error: failed to parse {CONFIG_FILE}: {e}")
+
+    service_url = (cfg.get("service_url") or "").rstrip("/")
+    channel_id = cfg.get("channel_id")
+    if require_channel and (not service_url or not channel_id):
+        sys.exit(
+            f"error: missing 'service_url' or 'channel_id' in {CONFIG_FILE}. "
+            "Start 'teams daemon' and message your bot in Teams to discover them."
+        )
+
+    allowed = cfg.get("allowed_user_ids") or []
+    if isinstance(allowed, str):
+        allowed = [allowed]
+
+    return {
+        "app_id": app_id,
+        "app_password": app_password,
+        "tenant_id": cfg.get("tenant_id") or "botframework.com",
+        "service_url": service_url,
+        "channel_id": channel_id,
+        "allowed_user_ids": [str(u) for u in allowed],
+        "listen_host": cfg.get("listen_host") or "127.0.0.1",
+        "listen_port": int(cfg.get("listen_port") or 3978),
+    }
+
+
+def get_bot_token(cfg: dict) -> str:
+    if TOKEN_FILE.exists():
+        try:
+            cached = json.loads(TOKEN_FILE.read_text())
+            if cached.get("expires_at", 0) > time.time() + 120 and cached.get("access_token"):
+                return cached["access_token"]
+        except Exception:
+            pass
+
+    token_url = f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token"
+    form = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": cfg["app_id"],
+        "client_secret": cfg["app_password"],
+        "scope": "https://api.botframework.com/.default",
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        token_url,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Bot OAuth HTTP {e.code}: {detail}") from e
+
+    access_token = body["access_token"]
+    expires_in = int(body.get("expires_in", 3600))
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = TOKEN_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"access_token": access_token, "expires_at": time.time() + expires_in}))
+    tmp.replace(TOKEN_FILE)
+    return access_token
+
+
+def bf_request(cfg: dict, method: str, path: str, payload: dict = None, service_url: str = None, timeout: int = 15) -> dict:
+    base = (service_url or cfg["service_url"]).rstrip("/")
+    url = f"{base}{path}"
+    token = get_bot_token(cfg)
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8").strip()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Bot Framework HTTP {e.code}: {detail}") from e
+
+
+def default_session() -> str:
+    return os.environ.get("TEAMS_SESSION") or Path.cwd().name or "agent"
+
+
+def safe_key(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", s)
+
+
+def load_topics() -> dict:
+    if not TOPICS_FILE.exists():
+        return {}
+    try:
+        return json.loads(TOPICS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_topics(topics: dict):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = TOPICS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(topics, indent=2))
+    tmp.replace(TOPICS_FILE)
+
+
+def get_session_entry(session_id: str) -> dict | None:
+    return load_topics().get(session_id)
+
+
+def create_thread(cfg: dict, session_id: str, title: str | None, first_activity: dict) -> dict:
+    topic_name = (title or f"{session_id} ({datetime.now().strftime('%b %d %H:%M')})")[:128]
+    activity = dict(first_activity)
+    if activity.get("text") and not activity.get("attachments"):
+        activity["text"] = f"**{topic_name}**\n\n{activity['text']}"
+
+    payload = {
+        "bot": {"id": cfg["app_id"]},
+        "isGroup": True,
+        "channelData": {"channel": {"id": cfg["channel_id"]}},
+        "activity": activity,
+    }
+    res = bf_request(cfg, "POST", "/v3/conversations", payload)
+    conv_id = res["id"]
+    entry = {
+        "conversation_id": conv_id,
+        "root_activity_id": res.get("activityId"),
+        "name": topic_name,
+        "created_at": time.time(),
+    }
+    topics = load_topics()
+    topics[session_id] = entry
+    save_topics(topics)
+    return entry
+
+
+def send_to_session(cfg: dict, session_id: str, title: str | None, activity: dict) -> tuple[dict, dict]:
+    entry = get_session_entry(session_id)
+    if entry is None:
+        entry = create_thread(cfg, session_id, title, activity)
+        return entry, {"id": entry.get("root_activity_id")}
+
+    conv_id_enc = urllib.parse.quote(entry["conversation_id"], safe="")
+    res = bf_request(cfg, "POST", f"/v3/conversations/{conv_id_enc}/activities", activity)
+    return entry, res
+
+
+def write_response(key: str, payload: dict):
+    RESP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = RESP_DIR / f"{safe_key(key)}.json.tmp"
+    dst = RESP_DIR / f"{safe_key(key)}.json"
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(dst)
+
+
+def read_response(key: str):
+    dst = RESP_DIR / f"{safe_key(key)}.json"
+    if not dst.exists():
+        return None
+    try:
+        data = json.loads(dst.read_text())
+        dst.unlink(missing_ok=True)
+        return data
+    except Exception:
+        return None
+
+
+def inbox_path(conv_id: str) -> Path:
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    return INBOX_DIR / f"{safe_key(conv_id)}.jsonl"
+
+
+def append_inbox(conv_id: str, payload: dict):
+    p = inbox_path(conv_id)
+    with open(p, "a") as f:
+        lock_file(f)
+        f.write(json.dumps(payload) + "\n")
+        unlock_file(f)
+
+
+def drain_inbox(conv_id: str, peek: bool = False) -> list[dict]:
+    p = inbox_path(conv_id)
+    if not p.exists():
+        return []
+    messages = []
+    with open(p, "r+") as f:
+        lock_file(f)
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    messages.append(json.loads(line))
+                except Exception:
+                    pass
+        if not peek and messages:
+            f.seek(0)
+            f.truncate()
+        unlock_file(f)
+    return messages
+
+
+def clean_teams_text(text: str) -> str:
+    # Remove <at>BotName</at> mentions and unescape HTML entities
+    cleaned = re.sub(r"<at>.*?</at>", "", text or "", flags=re.IGNORECASE | re.DOTALL)
+    return html.unescape(cleaned).strip()
+
+
+def build_approval_card(prompt: str, req_id: str, badge: str | None = None) -> dict:
+    body = [
+        {"type": "TextBlock", "text": prompt, "wrap": True, "size": "Medium"},
+    ]
+    if badge:
+        body.append({
+            "type": "TextBlock",
+            "text": badge,
+            "wrap": True,
+            "weight": "Bolder",
+            "spacing": "Medium",
+        })
+    card = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": body,
+    }
+    if not badge:
+        card["actions"] = [
+            {
+                "type": "Action.Submit",
+                "title": "✅ Approve",
+                "style": "positive",
+                "data": {"agent_action": "approve", "req_id": req_id, "prompt": prompt},
+            },
+            {
+                "type": "Action.Submit",
+                "title": "❌ Deny",
+                "style": "destructive",
+                "data": {"agent_action": "deny", "req_id": req_id, "prompt": prompt},
+            },
+        ]
+    return {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "content": card,
+    }
+
+
+def is_sender_allowed(cfg: dict, activity: dict) -> bool:
+    allowed = cfg["allowed_user_ids"]
+    if not allowed:
+        return True
+    sender = activity.get("from") or {}
+    candidates = {str(sender.get("aadObjectId") or ""), str(sender.get("id") or "")}
+    return bool(candidates & set(allowed))
+
+
+def handle_incoming_activity(cfg: dict, activity: dict):
+    act_type = activity.get("type")
+    if act_type != "message":
+        return
+
+    conv_id = (activity.get("conversation") or {}).get("id") or ""
+    service_url = (activity.get("serviceUrl") or cfg["service_url"] or "").rstrip("/")
+    sender = activity.get("from") or {}
+    aad_id = sender.get("aadObjectId") or ""
+    user_id = sender.get("id") or ""
+
+    # Helper: if user sends "setup" to discover config values
+    raw_text = clean_teams_text(activity.get("text") or "")
+    if raw_text.lower() == "setup":
+        channel_id = ((activity.get("channelData") or {}).get("channel") or {}).get("id") or conv_id.split(";")[0]
+        tenant_id = ((activity.get("channelData") or {}).get("tenant") or {}).get("id") or cfg["tenant_id"]
+        snippet = json.dumps({
+            "tenant_id": tenant_id,
+            "service_url": service_url + "/",
+            "channel_id": channel_id,
+            "allowed_user_ids": [aad_id or user_id],
+            "listen_host": cfg["listen_host"],
+            "listen_port": cfg["listen_port"],
+        }, indent=2)
+        print(f"[{datetime.now().isoformat()}] setup requested:\n{snippet}", flush=True)
+        try:
+            conv_enc = urllib.parse.quote(conv_id, safe="")
+            bf_request(
+                cfg,
+                "POST",
+                f"/v3/conversations/{conv_enc}/activities",
+                {"type": "message", "text": f"Copy this into `~/.config/teams/config.json`:\n```json\n{snippet}\n```"},
+                service_url=service_url,
+            )
+        except Exception as e:
+            print(f"[{datetime.now().isoformat()}] setup reply failed: {e}", file=sys.stderr, flush=True)
+        return
+
+    if not is_sender_allowed(cfg, activity):
+        return
+
+    # 1. Adaptive Card Approve/Deny submission
+    value = activity.get("value")
+    if isinstance(value, dict) and value.get("agent_action") in ("approve", "deny") and value.get("req_id"):
+        decision = value["agent_action"]
+        req_id = str(value["req_id"])
+        prompt = value.get("prompt") or ""
+        write_response(f"req_{req_id}", {"decision": decision, "ts": time.time(), "from": aad_id or user_id})
+
+        reply_to = activity.get("replyToId")
+        if reply_to and conv_id and service_url:
+            badge = "✅ Approved" if decision == "approve" else "❌ Denied"
+            try:
+                conv_enc = urllib.parse.quote(conv_id, safe="")
+                act_enc = urllib.parse.quote(reply_to, safe="")
+                bf_request(
+                    cfg,
+                    "PUT",
+                    f"/v3/conversations/{conv_enc}/activities/{act_enc}",
+                    {
+                        "type": "message",
+                        "id": reply_to,
+                        "attachments": [build_approval_card(prompt, req_id, badge=badge)],
+                    },
+                    service_url=service_url,
+                )
+            except Exception as e:
+                print(f"[{datetime.now().isoformat()}] card update failed: {e}", file=sys.stderr, flush=True)
+        return
+
+    # 2. Normal text message in a thread
+    if not raw_text:
+        return
+
+    payload = {
+        "text": raw_text,
+        "activity_id": activity.get("id"),
+        "conversation_id": conv_id,
+        "from": aad_id or user_id,
+        "ts": time.time(),
+    }
+    if conv_id:
+        write_response(f"conv_{conv_id}", payload)
+        append_inbox(conv_id, payload)
+
+
+def cmd_daemon(args):
+    cfg = load_config(require_channel=False)
+    host = args.host or cfg["listen_host"]
+    port = args.port or cfg["listen_port"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            print(f"[{datetime.now().isoformat()}] {self.address_string()} {fmt % a}", flush=True)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            if self.path.rstrip("/") != "/api/messages":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length)
+            try:
+                activity = json.loads(body.decode("utf-8"))
+            except Exception:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            # Acknowledge immediately so Teams doesn't time out
+            self.send_response(200)
+            self.end_headers()
+            try:
+                handle_incoming_activity(cfg, activity)
+            except Exception as e:
+                print(f"[{datetime.now().isoformat()}] activity error: {e}", file=sys.stderr, flush=True)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+
+    def handle_sig(signum, frame):
+        raise KeyboardInterrupt
+
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    print(f"[{datetime.now().isoformat()}] teams daemon listening on http://{host}:{port}/api/messages", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print(f"[{datetime.now().isoformat()}] teams daemon stopped", flush=True)
+
+
+def cmd_notify(args):
+    cfg = load_config()
+    entry, res = send_to_session(cfg, args.session, args.title, {
+        "type": "message",
+        "text": args.message,
+    })
+    if args.json:
+        print(json.dumps({
+            "ok": True,
+            "activity_id": res.get("id"),
+            "conversation_id": entry["conversation_id"],
+        }))
+
+
+def cmd_approve(args):
+    cfg = load_config()
+    req_id = secrets.token_hex(4)
+    send_to_session(cfg, args.session, args.title, {
+        "type": "message",
+        "attachments": [build_approval_card(args.message, req_id)],
+    })
+
+    deadline = time.time() + args.timeout
+    key = f"req_{req_id}"
+    while time.time() < deadline:
+        resp = read_response(key)
+        if resp:
+            decision = resp["decision"]
+            print(decision)
+            sys.exit(0 if decision == "approve" else 1)
+        time.sleep(0.5)
+
+    print("timeout")
+    sys.exit(2)
+
+
+def cmd_ask(args):
+    cfg = load_config()
+    sent_at = time.time()
+    entry, _ = send_to_session(cfg, args.session, args.title, {
+        "type": "message",
+        "text": args.message,
+    })
+    conv_id = entry["conversation_id"]
+    deadline = time.time() + args.timeout
+
+    while time.time() < deadline:
+        resp = read_response(f"conv_{conv_id}")
+        if resp and resp.get("ts", 0) >= sent_at:
+            drain_inbox(conv_id)
+            print(resp["text"])
+            sys.exit(0)
+        time.sleep(0.5)
+
+    print("timeout", file=sys.stderr)
+    sys.exit(2)
+
+
+def cmd_inbox(args):
+    entry = get_session_entry(args.session)
+    if not entry:
+        return
+    msgs = drain_inbox(entry["conversation_id"], peek=args.peek)
+    if args.json:
+        print(json.dumps(msgs))
+    else:
+        for m in msgs:
+            print(m["text"])
+
+
+def cmd_wait(args):
+    cfg = load_config()
+    entry = get_session_entry(args.session)
+    if not entry:
+        entry = create_thread(cfg, args.session, args.title, {
+            "type": "message",
+            "text": "Session started — reply here anytime to steer the agent.",
+        })
+    conv_id = entry["conversation_id"]
+    deadline = (time.time() + args.timeout) if args.timeout > 0 else None
+
+    while True:
+        msgs = drain_inbox(conv_id)
+        if msgs:
+            if args.json:
+                print(json.dumps(msgs))
+            else:
+                for m in msgs:
+                    print(m["text"])
+            sys.exit(0)
+        if deadline is not None and time.time() >= deadline:
+            print("timeout", file=sys.stderr)
+            sys.exit(2)
+        time.sleep(0.5)
+
+
+def cmd_close(args):
+    cfg = load_config()
+    topics = load_topics()
+    entry = topics.pop(args.session, None)
+    if not entry:
+        sys.exit(f"No open thread found for session '{args.session}'")
+    try:
+        conv_enc = urllib.parse.quote(entry["conversation_id"], safe="")
+        bf_request(cfg, "POST", f"/v3/conversations/{conv_enc}/activities", {
+            "type": "message",
+            "text": f"🔒 **Session closed:** {entry['name']}",
+        })
+    except Exception as e:
+        print(f"warning: failed to post closing message: {e}", file=sys.stderr)
+    save_topics(topics)
+    print(f"Closed thread: {entry['name']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="teams", description="2-way MS Teams CLI with isolated channel threads per session")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_common(p):
+        p.add_argument("--session", default=default_session(), help="Session ID (default: $TEAMS_SESSION or cwd name)")
+        p.add_argument("--title", default=None, help="Optional custom thread title when creating a new thread")
+
+    p_notify = sub.add_parser("notify", help="Send a one-way notification")
+    p_notify.add_argument("message", help="Notification text")
+    add_common(p_notify)
+    p_notify.add_argument("--json", action="store_true", help="Output JSON")
+    p_notify.set_defaults(func=cmd_notify)
+
+    p_approve = sub.add_parser("approve", help="Request Approve/Deny Adaptive Card (exit 0=approve, 1=deny, 2=timeout)")
+    p_approve.add_argument("message", help="Approval prompt")
+    add_common(p_approve)
+    p_approve.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default: 300)")
+    p_approve.set_defaults(func=cmd_approve)
+
+    p_ask = sub.add_parser("ask", help="Ask a question and wait for a text reply")
+    p_ask.add_argument("message", help="Question text")
+    add_common(p_ask)
+    p_ask.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default: 300)")
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_inbox = sub.add_parser("inbox", help="Read unread unprompted messages for this session")
+    p_inbox.add_argument("--session", default=default_session(), help="Session ID")
+    p_inbox.add_argument("--peek", action="store_true", help="Do not clear messages after reading")
+    p_inbox.add_argument("--json", action="store_true", help="Output JSON")
+    p_inbox.set_defaults(func=cmd_inbox)
+
+    p_wait = sub.add_parser("wait", help="Wait for an unprompted message in this session's thread")
+    add_common(p_wait)
+    p_wait.add_argument("--timeout", type=int, default=0, help="Timeout in seconds (0 = wait forever)")
+    p_wait.add_argument("--json", action="store_true", help="Output JSON")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_close = sub.add_parser("close", help="Close the session's Teams thread")
+    p_close.add_argument("--session", default=default_session(), help="Session ID to close")
+    p_close.set_defaults(func=cmd_close)
+
+    p_daemon = sub.add_parser("daemon", help="Run local Bot Framework webhook HTTP server")
+    p_daemon.add_argument("--host", default=None, help="Bind host (default from config or 127.0.0.1)")
+    p_daemon.add_argument("--port", type=int, default=None, help="Bind port (default from config or 3978)")
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

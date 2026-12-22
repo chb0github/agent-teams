@@ -1,0 +1,42 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.16/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.16",
+  "version": "1.0.0",
+  "id": "REPLACE_WITH_MICROSOFT_APP_ID",
+  "packageName": "com.agent.teams.bot",
+  "developer": {
+    "name": "Agent Teams",
+    "websiteUrl": "https://github.com/chb0github/agent-teams",
+    "privacyUrl": "https://github.com/chb0github/agent-teams",
+    "termsOfUseUrl": "https://github.com/chb0github/agent-teams"
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "name": {
+    "short": "AgentBot",
+    "full": "Agent Teams 2-Way Bot"
+  },
+  "description": {
+    "short": "2-way Microsoft Teams communication for AI coding agents",
+    "full": "Isolated channel threads, Approve/Deny Adaptive Cards, and unprompted replies for AI coding agents."
+  },
+  "accentColor": "#4F46E5",
+  "bots": [
+    {
+      "botId": "REPLACE_WITH_MICROSOFT_APP_ID",
+      "scopes": [
+        "team",
+        "personal"
+      ],
+      "supportsFiles": false,
+      "isNotificationOnly": false
+    }
+  ],
+  "permissions": [
+    "identity",
+    "messageTeamMembers"
+  ],
+  "validDomains": []
+}
