@@ -69,6 +69,17 @@ Set your Azure Bot's **Messaging endpoint** to:
 https://<your-tunnel-domain>/api/messages
 ```
 
+#### Securing the Webhook with HMAC-SHA256
+Add `"hmac_secret"` to `~/.config/teams/config.json` (or set `TEAMS_HMAC_SECRET`) to reject any unsigned or invalid `POST /api/messages` request with `401 Unauthorized`:
+```json
+{
+  "hmac_secret": "<base64-or-utf8-shared-secret>"
+}
+```
+`teams daemon` verifies the raw request body using constant-time `HMAC-SHA256` against either:
+- `Authorization: HMAC <base64_digest>` (Microsoft Teams Outgoing Webhook format), or
+- `X-Signature-256: sha256=<hex_digest>` / `X-Hub-Signature-256: sha256=<hex_digest>` (for Cloudflare Worker / reverse-proxy signing).
+
 ### 5. Sideload the Teams App & Auto-Generate Config
 1. Edit [`teams-app/manifest.json`](teams-app/manifest.json) and replace `REPLACE_WITH_MICROSOFT_APP_ID` with your App ID.
 2. Add a `color.png` (192×192) and `outline.png` (32×32) into `teams-app/` and zip the three files into `agent-teams.zip`.
