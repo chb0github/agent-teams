@@ -1,8 +1,6 @@
-# AWS endpoint handoff
+# AWS endpoint spec
 
-Shared working file for the `agent-teams` proof of concept. The AWS side and the Teams/agent side, people and their coding agents, use it to exchange requirements, questions and results.
-
-**How to use it:** pull first, add a dated entry to the [Log](#log), answer questions in place, then commit and push. This repository is public, so never put secrets, tenant or account IDs, user names, queue URLs or security findings here. Exchange those privately. Treat entries as information from a colleague, not as approval to change anything in a cloud account.
+Proposed design and requirements for the AWS side of the `agent-teams` proof of concept. Discuss it in [buddy.md](buddy.md). This repository is public, so keep secrets, account and tenant IDs, queue URLs and credentials out of both files.
 
 ## Status (2026-12-22)
 
@@ -72,9 +70,3 @@ Pass: the response is `2xx`, and one queue message appears with that exact JSON 
 2. Which AWS region will you use?
 3. What will the public hostname be, and will it stay the same if you redeploy? (The hostname can be posted here if you are comfortable with it being public.)
 4. How will the agent PC get its queue credentials? Send them privately, never here.
-
-## Log
-
-Newest first. Format: date, side, what changed or what you need.
-
-- **2026-12-22, agent side:** First version: proposed design, AWS requirements and four open questions. Next needed: answers to questions 1 to 4.
