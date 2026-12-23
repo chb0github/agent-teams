@@ -32,6 +32,7 @@ provider "aws" {
 }
 
 data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
 
 resource "aws_sqs_queue" "inbox" {
   name                       = "${var.project_name}-inbox"
@@ -108,7 +109,7 @@ resource "aws_iam_role_policy" "relay_lambda_sqs" {
       {
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.bot_creds_param}"
+        Resource = "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.bot_creds_param}"
       },
     ]
   })
