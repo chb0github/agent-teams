@@ -154,6 +154,7 @@ locals {
     "GET /poll",
     "POST /ack",
     "POST /close",
+    "PUT /listener",
     "DELETE /device",
   ])
 }

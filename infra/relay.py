@@ -442,7 +442,45 @@ def handle_bot_webhook(body_str: str, headers: dict) -> dict:
                 pass
             return json_resp(200)
 
-        # Outside any session thread and not a pair command
+        # Outside any session thread and not a pair command: check if user has a listener device
+        l_res = table.get_item(Key={"pk": f"LISTENER#{aad_id}", "sk": "META"})
+        l_item = l_res.get("Item")
+        if l_item and l_item.get("device_id") and raw_text and act_id:
+            listener_dev = l_item["device_id"]
+            session_id = f"chat-{act_id}"
+            now_ts = int(time.time())
+            now_iso = datetime.now(timezone.utc).isoformat()
+            ttl_24h = now_ts + 86400
+            table.put_item(Item={
+                "pk": f"DEV#{listener_dev}",
+                "sk": f"SESS#{session_id}",
+                "root_id": act_id,
+                "title": raw_text[:64],
+                "closed": False,
+            })
+            table.put_item(Item={
+                "pk": f"ROOT#{conv_id}#{act_id}",
+                "sk": "META",
+                "device_id": listener_dev,
+                "session_id": session_id,
+                "aad_id": aad_id,
+                "conv_id": conv_id,
+                "service_url": service_url,
+            })
+            table.put_item(Item={
+                "pk": f"INBOX#{listener_dev}",
+                "sk": f"MSG#{int(time.time() * 1000)}#{act_id}",
+                "id": act_id,
+                "session_id": session_id,
+                "kind": "text",
+                "text": raw_text,
+                "req_id": "",
+                "decision": "",
+                "received_at": now_iso,
+                "ttl": ttl_24h,
+            })
+            return json_resp(200)
+
         try:
             bf_request(creds, service_url, "POST", f"/v3/conversations/{conv_enc}/activities", {
                 "type": "message",
@@ -660,6 +698,7 @@ def handle_poll(dev: dict, query: dict) -> dict:
     device_id = dev["device_id"]
     wait = min(max(int((query or {}).get("wait") or 0), 0), 20)
     session_filter = (query or {}).get("session_id") or ""
+    session_prefix = (query or {}).get("session_prefix") or ""
     deadline = time.time() + wait
 
     while True:
@@ -667,6 +706,8 @@ def handle_poll(dev: dict, query: dict) -> dict:
         items = res.get("Items") or []
         if session_filter:
             items = [i for i in items if i.get("session_id") == session_filter]
+        elif session_prefix:
+            items = [i for i in items if (i.get("session_id") or "").startswith(session_prefix)]
         if items or time.time() >= deadline:
             msgs = [{
                 "id": i["id"],
@@ -719,11 +760,34 @@ def handle_close(dev: dict, body: dict) -> dict:
     return json_resp(204)
 
 
-def handle_delete_device(headers: dict) -> dict:
+def handle_listener(dev: dict, body: dict) -> dict:
+    enabled = bool(body.get("enabled"))
+    aad_id = dev["aad_id"]
+    device_id = dev["device_id"]
+    if enabled:
+        table.put_item(Item={
+            "pk": f"LISTENER#{aad_id}",
+            "sk": "META",
+            "device_id": device_id,
+            "updated_at": int(time.time()),
+        })
+    else:
+        l_res = table.get_item(Key={"pk": f"LISTENER#{aad_id}", "sk": "META"})
+        l_item = l_res.get("Item")
+        if l_item and l_item.get("device_id") == device_id:
+            table.delete_item(Key={"pk": f"LISTENER#{aad_id}", "sk": "META"})
+    return json_resp(204)
+
+
+def handle_delete_device(dev: dict, headers: dict) -> dict:
     auth = get_header(headers, "Authorization") or ""
     scheme, _, key = auth.strip().partition(" ")
     if scheme.lower() != "bearer" or not key:
         return json_resp(401)
+    l_res = table.get_item(Key={"pk": f"LISTENER#{dev['aad_id']}", "sk": "META"})
+    l_item = l_res.get("Item")
+    if l_item and l_item.get("device_id") == dev["device_id"]:
+        table.delete_item(Key={"pk": f"LISTENER#{dev['aad_id']}", "sk": "META"})
     table.delete_item(Key={"pk": f"DEVKEY#{sha256_hex(key)}", "sk": "META"})
     return json_resp(204)
 
@@ -766,7 +830,9 @@ def handler(event, context):
         return handle_ack(dev, body)
     if route_key == "POST /close":
         return handle_close(dev, body)
+    if route_key == "PUT /listener":
+        return handle_listener(dev, body)
     if route_key == "DELETE /device":
-        return handle_delete_device(headers)
+        return handle_delete_device(dev, headers)
 
     return json_resp(404)
